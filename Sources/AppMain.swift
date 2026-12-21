@@ -258,6 +258,8 @@ struct UITestHostView: View {
                         .accessibilityIdentifier("test.connectWF")
                     Button("Controls Busy") { headphones.simulateDeviceConnection(named: "WF-1000XM5", controlBusy: true) }
                         .accessibilityIdentifier("test.controlsBusy")
+                    Button("Yield Controls") { headphones.simulateYieldedControlChannel() }
+                        .accessibilityIdentifier("test.yieldControls")
                     Button("Schedule Retry") { headphones.simulateScheduledRetry() }
                         .accessibilityIdentifier("test.scheduleRetry")
                     Button("Connect WH") { headphones.simulateDeviceConnection(named: "WH-1000XM5") }

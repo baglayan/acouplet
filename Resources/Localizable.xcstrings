@@ -7090,6 +7090,40 @@
         }
       }
     },
+    "Controlled by %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Controlled by %@"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ denetliyor"
+          }
+        }
+      }
+    },
+    "Controlled by another device": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Controlled by another device"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Başka bir cihaz denetliyor"
+          }
+        }
+      }
+    },
     "Controls busy": {
       "extractionState": "manual",
       "localizations": {
@@ -16003,6 +16037,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "The headphone protocol changed during the connection change."
+          }
+        }
+      }
+    },
+    "The headphones are controlled by %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The headphones are controlled by %@."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kulaklıklar %@ tarafından denetleniyor."
+          }
+        }
+      }
+    },
+    "The headphones are controlled by another device.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The headphones are controlled by another device."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kulaklıklar başka bir cihaz tarafından denetleniyor."
           }
         }
       }

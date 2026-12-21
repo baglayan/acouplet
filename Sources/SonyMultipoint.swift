@@ -9,6 +9,14 @@ struct SonyMultipointDevice: Equatable, Identifiable, Sendable {
     var id: String { address }
     var isConnected: Bool { connectionID != 0 }
 
+    var isComputer: Bool {
+        let major = (classOfDevice >> 8) & 0x1F
+        if major == 1 { return true }
+        let words = name.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let normalized = " " + words.joined(separator: " ") + " "
+        return [" macbook ", " macbook pro ", " macbook air ", " mac mini ", " mac studio ", " mac pro ", " imac ", " imac pro "].contains { normalized.contains($0) }
+    }
+
     var symbolName: String {
         let major = (classOfDevice >> 8) & 0x1F
         let minor = (classOfDevice >> 2) & 0x3F

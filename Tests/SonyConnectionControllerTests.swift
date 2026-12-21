@@ -494,6 +494,35 @@ final class SonyConnectionControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testStuckClassicRetirementTimesOutAndAllowsANewOpen() async {
+        let controller = SonyHeadphonesController(startAutomatically: false, simulated: true)
+        defer { controller.simulateControlLoss() }
+        controller.rfcommRetirementTimeout = 0.1
+        let device = ServiceDiscoveryDevice()
+        let oldChannel = DeferredRFCOMMChannel()
+        oldChannel.deliversCloseNotification = false
+        device.service = ServiceDiscoveryRecord()
+        device.channel = oldChannel
+        controller.simulateSonyLink(to: device)
+        controller.simulateHandshakeTimeout()
+        await fulfillment(of: [oldChannel.closeFinished], timeout: 2)
+        XCTAssertEqual(controller.rfcommCloseCompletion.wait(timeout: .now()), .timedOut)
+        let retired = expectation(description: "Stuck retirement timed out")
+        controller.rfcommCloseCompletion.notify(queue: .main) { retired.fulfill() }
+        await fulfillment(of: [retired], timeout: 2)
+        XCTAssertTrue(controller.diagnosticReport.contains("RFCOMM retirement timed out"))
+        XCTAssertEqual(device.discoveryCallbacks.count, 1)
+        device.channel = nil
+        device.service = ServiceDiscoveryRecord()
+        let opened = expectation(description: "Replacement opened after retirement timeout")
+        device.onOpen = { opened.fulfill() }
+        device.complete()
+        await fulfillment(of: [opened], timeout: 2)
+        XCTAssertEqual(device.openedChannels, [7, 7])
+        XCTAssertEqual(controller.linkState, .opening)
+    }
+
+    @MainActor
     func testClassicOpeningTimeoutDoesNotReleaseUnresolvedRetirement() async {
         let controller = SonyHeadphonesController(startAutomatically: false, simulated: true)
         let device = ServiceDiscoveryDevice()

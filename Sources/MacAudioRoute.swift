@@ -61,6 +61,61 @@ struct MacAudioRoute: Equatable, Sendable {
             return channels
         }
     }
+
+    static func isPlaying(toHeadphones address: String) -> Bool {
+        guard let target = SonyBLEIdentity.normalizedAddress(address) else { return false }
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &devicesAddress, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioObjectID>.stride) else { return false }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.stride
+        var devices = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &devicesAddress, 0, nil, &size, &devices) == noErr else {
+            return false
+        }
+        return devices.contains { deviceID in
+            guard deviceID != kAudioObjectUnknown,
+                  bluetoothOutputMatches(deviceID, address: target) else { return false }
+            var runningAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var running: UInt32 = 0
+            var runningSize = UInt32(MemoryLayout<UInt32>.size)
+            return AudioObjectGetPropertyData(deviceID, &runningAddress, 0, nil, &runningSize, &running) == noErr && running != 0
+        }
+    }
+
+    private static func bluetoothOutputMatches(_ deviceID: AudioObjectID, address: String) -> Bool {
+        var transportAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var transportSize = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &transportAddress, 0, nil, &transportSize, &transport) == noErr,
+              transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else {
+            return false
+        }
+        var uidAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var uidValue: Unmanaged<CFString>?
+        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, &uidValue) == noErr,
+              let uid = uidValue?.takeRetainedValue() as String? else { return false }
+        guard uid.count == 17 || (uid.count > 17 && uid.dropFirst(17).first == ":"),
+              let source = SonyBLEIdentity.normalizedAddress(String(uid.prefix(17))) else { return false }
+        return source == address
+    }
 }
 
 @MainActor
