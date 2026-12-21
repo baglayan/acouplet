@@ -1153,7 +1153,7 @@ struct HeadphoneConnectionView: View {
         case .acknowledged: String(localized: "Power Off Requested")
         case .disconnected: String(localized: "Headphones Disconnected")
         case .unconfirmed: String(localized: "Power Off Not Confirmed")
-        case nil: isSearching ? String(localized: "Checking Bluetooth…") : isConnecting ? String(localized: "Connecting…") : hasConnectionFailure ? String(localized: "Couldn’t connect to controls") : String(localized: "Not Connected")
+        case nil: isSearching ? String(localized: "Checking Bluetooth…") : isConnecting ? String(localized: "Connecting…") : headphones.yieldingControlChannel ? headphones.yieldedControlTitle : hasConnectionFailure ? String(localized: "Couldn’t connect to controls") : String(localized: "Not Connected")
         }
     }
 

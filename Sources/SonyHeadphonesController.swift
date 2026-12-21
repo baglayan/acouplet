@@ -957,7 +957,9 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         case .opening: String(localized: "Connecting…")
         case .handshaking: String(localized: "Syncing…")
         case .ready: String(localized: "Connected")
-        case .controlBusy: String(localized: "Controls busy")
+        case .controlBusy: yieldingControlChannel
+            ? yieldedControlTitle
+            : String(localized: "Controls busy")
         case .failed(let message): message
         }
     }
@@ -975,6 +977,11 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
             "Bluetooth device: \(isDeviceConnected ? "Connected" : "Disconnected")",
             "Sony control: \(controlState)",
             "Sony control session: \(controlSession)",
+            "Control channel yielded: \(yieldingControlChannel ? "Yes" : "No")",
+            "Local host in multipoint inventory: \(lastKnownLocalHostInInventory ? "Yes" : "No")",
+            "Local host is selected source: \(localHostIsSelectedMultipointSource() ? "Yes" : "No")",
+            "Local host playing to headphones: \(localHostIsPlayingToHeadphones() ? "Yes" : "No")",
+            "Last known connected multipoint count: \(lastKnownConnectedMultipointCount)",
             "Protocol: \(controlProtocol)",
             "Protocol version: \(protocolVersion.map { String(format: "%08X", $0) } ?? "Unknown")",
             "LE peripheral: \(controlPeripheralID == nil ? "Not connected" : "Connected; identifier omitted")",
@@ -1069,7 +1076,12 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
             + "\n\nHeadphone control history\n" + diagnosticHistory.report
     }
 
-    var diagnosticPrivateNames: [String] { [deviceName == deviceModel.name ? "" : deviceName] + multipoint.devices.map(\.name) }
+    var diagnosticPrivateNames: [String] {
+        [deviceName == deviceModel.name ? "" : deviceName]
+            + multipoint.devices.map(\.name)
+            + lastKnownMultipointDeviceNames
+            + [yieldedControlDeviceName].compactMap { $0 }
+    }
 
     private var currentCodecSource: CodecSource? {
         guard protocolInformation?.generation == .v2, audioFeatures.supportsCodecStatus, isDeviceConnected, systemControlContextIsAvailable,
@@ -1233,6 +1245,7 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
     private var isSystemSleeping = false
     private(set) var isTerminating = false
     var terminationDrainTimeout: TimeInterval = 1.5
+    var rfcommRetirementTimeout: TimeInterval = 3
     private var terminationDrain: (id: UUID, completion: @MainActor () -> Void)?
     private var terminationDrainExpired = false
     private var retryWorkItem: DispatchWorkItem?
@@ -1342,6 +1355,20 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
     private var noiseReadTimeouts: [[UInt8]: (id: UUID, work: DispatchWorkItem?)] = [:]
     private var noiseAvailabilityReadObsolete = false
     private var reconnectAutomatically = true
+    @Published private(set) var yieldingControlChannel = false
+    @Published private(set) var yieldedControlDeviceName: String?
+    private var rapidControlLossCount = 0
+    private var controlReadyAt: Date?
+    private var lastKnownSelectedSourceAddress: String?
+    private var lastKnownSelectedSourceName: String?
+    private var lastKnownSelectedSourceIsComputer = false
+    private var lastKnownConnectedMultipointCount = 0
+    private var lastKnownLocalHostInInventory = false
+    private var lastKnownOtherConnectedDeviceNames: [String] = []
+    private var lastKnownMultipointDeviceNames: [String] = []
+    private var rfcommRetirementTimeoutWorkItem: DispatchWorkItem?
+    private let controlContentionWindow: TimeInterval = 8
+    private let controlContentionYieldThreshold = 2
     private var legacyOptimizerTimeout: DispatchWorkItem?
     private var legacyOptimizerTimeoutPhase: SonyLegacyOptimizerTransition.Phase?
     private var headGesturePracticeTimeout: DispatchWorkItem?
@@ -1442,6 +1469,7 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         }
         #if DEBUG
         isSimulated = simulated || simulatedReady
+        if isSimulated { rfcommRetirementTimeout = 60 }
         simulatesSettingReplies = simulatedReady || CommandLine.arguments.contains("-ui-testing")
         if isSimulated, !simulatedReady {
             linkState = .disconnected
@@ -1477,6 +1505,17 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
     var simulatedControlSession: UInt64 { controlSession }
     var simulatedControlAddresses: Set<String> { controlAddresses }
     var simulatedReconnectAutomatically: Bool { reconnectAutomatically }
+    var simulatedYieldingControlChannel: Bool { yieldingControlChannel }
+    var simulatedLocalHostAddress: String?
+    var simulatedLocalHostIsPlaying = false
+    func simulateUnexpectedControlDisconnect() {
+        guard isSimulated else { return }
+        closeSonyLink()
+        isDeviceConnected = true
+        linkState = .controlBusy
+        lastErrorMessage = String(localized: "The headphone controls disconnected.")
+        scheduleControlReconnectAfterLoss()
+    }
     var simulatedHandshakeTimeoutPending: Bool { handshakeTimeoutWorkItem != nil }
     private(set) var simulatedHandshakeTimeoutDeadline: DispatchTime?
     private(set) var simulatedAcknowledgmentTimeoutDeadline: DispatchTime?
@@ -1828,6 +1867,13 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         recoverClassicConnection()
     }
 
+    func simulateYieldedControlChannel() {
+        guard isSimulated else { return }
+        simulateDeviceConnection(named: "WH-1000XM5", controlBusy: true)
+        beginControlChannelYield()
+        linkState = .controlBusy
+    }
+
     func simulateDeviceConnection(named name: String?, controlBusy: Bool = false, peripheralIdentifier: UUID? = nil,
                                   supportsEarpieceSelection: Bool = false, simulatedAddress: String? = nil,
                                   galleryModel: SonyDeviceModel? = nil, galleryColor: UInt8? = nil,
@@ -1878,6 +1924,8 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         simulatedMode = .soundQuality
         controlChannelID = 9
         lastSyncDate = Date()
+        controlReadyAt = Date()
+        clearControlChannelYield()
         stage = .ready
         let modernNoiseSettings = galleryModel == nil && CommandLine.arguments.contains("-ui-testing")
             && CommandLine.arguments.contains("--modern-noise-settings")
@@ -2335,6 +2383,7 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         guard !isSystemSleeping, isBluetoothInitialized, connectionTransition?.isFinished != false,
               multipointTransition?.isFinished != false, recoveryUsesBLE == nil else { return }
         if enabled {
+            clearControlChannelYield()
             cancelScheduledRetry(resetAttempts: true)
             refresh(shouldOpenLink: true)
             requestCurrentSettings()
@@ -2357,6 +2406,7 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
               recoveryUsesBLE == nil || commonConnectionRecoveryAddress != nil else { return }
         clearCommonConnectionRecovery()
         if reconnectExpiredControlReads() { return }
+        clearControlChannelYield()
         cancelScheduledRetry(resetAttempts: true)
         refresh(shouldOpenLink: true, automatically: false)
         requestCurrentSettings()
@@ -2400,6 +2450,10 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
               deviceActionTransition?.isFinished != false, canRecoverDeviceAction,
               nextRetryDate.map({ $0 <= Date() }) ?? true,
               let device, device.isClassicConnected() else { return false }
+        if yieldingControlChannel {
+            guard localHostIsPlayingToHeadphones() else { return false }
+            clearControlChannelYield()
+        }
         #if DEBUG
         guard bleTransport == nil, preparingBLETransport == nil else { return false }
         #endif
@@ -2506,7 +2560,11 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         guard !isSystemSleeping else { return }
         expireCaseBattery(at: Date())
         updateRetryCountdown()
-        refresh(shouldOpenLink: reconnectAutomatically)
+        if yieldingControlChannel, localHostIsPlayingToHeadphones() {
+            clearControlChannelYield()
+        }
+        refresh(shouldOpenLink: reconnectAutomatically && !yieldingControlChannel)
+        releaseControlChannelForMultipointHandoff()
         guard stage == .ready else { return }
         syncPollCount += 1
         if syncPollCount >= 5 {
@@ -3597,6 +3655,7 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
             return
         }
         if shouldOpenLink, channel == nil, stage == .idle {
+            guard !automatically || !yieldingControlChannel else { return }
             guard nextRetryDate.map({ $0 <= Date() }) ?? true else { return }
             nextRetryDate = nil
             retrySecondsRemaining = nil
@@ -4089,6 +4148,7 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         }
         guard multipointTransition?.isFinished != false else { return }
         clearCommonConnectionRecovery()
+        clearControlChannelYield()
         if (connectionTransition?.phase == .failed && (!isReady || connectionTransition?.generation == .v1)) || connectionTransition?.phase == .pairingRequired,
            transitionAddress != nil,
            connectionTransition?.retryRecovery() == true {
@@ -7839,8 +7899,10 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
                 self.recordDiagnostic("RFCOMM retirement completed; retiredSession=\(closingSession); delegateStatus=\(delegateStatus); closeStatus=\(closeStatus)")
                 for identifier in closingWrites.keys { self.classicWrites[identifier] = nil }
                 self.rfcommCloseCompletion.leave()
+                if self.retiringChannelIO.isEmpty { self.cancelRFCOMMRetirementTimeout() }
             }
             closingIO.close(completion: finishClosing)
+            scheduleRFCOMMRetirementTimeout()
         }
         handshakeTimeoutWorkItem?.cancel()
         handshakeTimeoutWorkItem = nil
@@ -11030,6 +11092,7 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
             var receivedMultipoint = multipoint
             let updatedMultipoint = receivedMultipoint.update(payload)
             if multipoint != receivedMultipoint { multipoint = receivedMultipoint }
+            if updatedMultipoint { rememberMultipointOwnership() }
             if updatedMultipoint || (payload.count >= 2 && [0x37, 0x39].contains(payload[0]) && payload[1] == multipoint.inventoryInquiryType) {
                 if updatedMultipoint { lastSyncDate = Date() }
                 receiveMultipoint(payload)
@@ -11070,6 +11133,7 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
                     announcedAudioSourceAddress = source.address
                     if changed { audioSourceChanges.send(source) }
                 }
+                releaseControlChannelForMultipointHandoff()
                 return
             }
             if receiveWearingStatus(payload) || receiveSoundPressure(payload) || receiveExposure(payload) || receiveVolumeProtection(payload) { return }
@@ -12485,6 +12549,8 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         retrySecondsRemaining = nil
         lastErrorMessage = nil
         lastSyncDate = Date()
+        controlReadyAt = Date()
+        clearControlChannelYield()
         if isInitialSync, !usesBluetoothLE, protocolInformation?.generation == .v2,
            connectionTimeSyncSession != controlSession,
            let payload = SonyConnectionEstablishedTime.payload(supportedFunctions: supportedFunctions, at: Date(), timeZone: .current) {
@@ -12947,10 +13013,14 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         }
         linkState = .controlBusy
         lastErrorMessage = message
-        scheduleRetry()
+        scheduleControlReconnectAfterLoss()
     }
 
     private func scheduleRetry() {
+        guard !yieldingControlChannel else {
+            cancelScheduledRetry(resetAttempts: false)
+            return
+        }
         guard commonConnectionHoldAddress != address else {
             cancelScheduledRetry(resetAttempts: false)
             return
@@ -13232,12 +13302,155 @@ final class SonyHeadphonesController: NSObject, ObservableObject {
         if isDeviceConnected {
             linkState = .controlBusy
             lastErrorMessage = String(localized: "The headphone controls disconnected.")
-            scheduleRetry()
+            scheduleControlReconnectAfterLoss()
         } else {
+            clearControlChannelYield(resetHistory: true)
             linkState = .disconnected
             if multipointTransition?.phase == .recovering || connectionTransition?.phase == .recovering || recoveryUsesBLE != nil {
                 scheduleRetry()
             }
         }
+    }
+
+    private func rememberMultipointOwnership() {
+        guard !multipoint.inventoryIsStale, let inventory = multipoint.inventory else { return }
+        lastKnownConnectedMultipointCount = inventory.devices.filter(\.isConnected).count
+        lastKnownSelectedSourceAddress = inventory.selectedSource.flatMap { SonyBLEIdentity.normalizedAddress($0.address) }
+        lastKnownSelectedSourceName = inventory.selectedSource?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if lastKnownSelectedSourceName?.isEmpty == true { lastKnownSelectedSourceName = nil }
+        lastKnownSelectedSourceIsComputer = inventory.selectedSource?.isComputer == true
+        lastKnownMultipointDeviceNames = inventory.devices.map(\.name).filter { !$0.isEmpty }
+        if let local = localHostAddress() {
+            lastKnownLocalHostInInventory = inventory.devices.contains {
+                $0.isConnected && SonyBLEIdentity.normalizedAddress($0.address) == local
+            }
+            lastKnownOtherConnectedDeviceNames = inventory.devices.compactMap { device in
+                guard device.isConnected, SonyBLEIdentity.normalizedAddress(device.address) != local else { return nil }
+                let name = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return name.isEmpty ? nil : name
+            }
+        } else {
+            lastKnownLocalHostInInventory = false
+            lastKnownOtherConnectedDeviceNames = []
+        }
+    }
+
+    private func localHostAddress() -> String? {
+        #if DEBUG
+        if isSimulated { return simulatedLocalHostAddress.flatMap(SonyBLEIdentity.normalizedAddress) }
+        #endif
+        guard let address = IOBluetoothHostController.default()?.addressAsString().flatMap(SonyBLEIdentity.normalizedAddress),
+              address != "00:00:00:00:00:00" else { return nil }
+        return address
+    }
+
+    private func localHostIsPlayingToHeadphones() -> Bool {
+        #if DEBUG
+        if isSimulated { return simulatedLocalHostIsPlaying }
+        #endif
+        return MacAudioRoute.isPlaying(toHeadphones: address)
+    }
+
+    var yieldedControlTitle: String {
+        if let name = yieldedControlDeviceName {
+            return String(localized: "Controlled by \(name)")
+        }
+        return String(localized: "Controlled by another device")
+    }
+
+    private var yieldedControlMessage: String {
+        if let name = yieldedControlDeviceName {
+            return String(localized: "The headphones are controlled by \(name).")
+        }
+        return String(localized: "The headphones are controlled by another device.")
+    }
+
+    private func resolvedYieldedControlDeviceName() -> String? {
+        if !localHostIsSelectedMultipointSource(), let name = lastKnownSelectedSourceName {
+            return name
+        }
+        if lastKnownOtherConnectedDeviceNames.count == 1 {
+            return lastKnownOtherConnectedDeviceNames[0]
+        }
+        return nil
+    }
+
+    private func beginControlChannelYield() {
+        yieldingControlChannel = true
+        yieldedControlDeviceName = resolvedYieldedControlDeviceName()
+        lastErrorMessage = yieldedControlMessage
+    }
+
+    private func clearControlChannelYield(resetHistory: Bool = false) {
+        yieldingControlChannel = false
+        yieldedControlDeviceName = nil
+        if resetHistory {
+            rapidControlLossCount = 0
+            controlReadyAt = nil
+            lastKnownSelectedSourceAddress = nil
+            lastKnownSelectedSourceName = nil
+            lastKnownSelectedSourceIsComputer = false
+            lastKnownConnectedMultipointCount = 0
+            lastKnownLocalHostInInventory = false
+            lastKnownOtherConnectedDeviceNames = []
+            lastKnownMultipointDeviceNames = []
+        }
+    }
+
+    private func localHostIsSelectedMultipointSource() -> Bool {
+        guard let local = localHostAddress(), let selected = lastKnownSelectedSourceAddress else { return false }
+        return selected == local
+    }
+
+    private func scheduleRFCOMMRetirementTimeout() {
+        rfcommRetirementTimeoutWorkItem?.cancel()
+        let timeout = rfcommRetirementTimeout
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.abandonStuckRFCOMMRetirement() }
+        }
+        rfcommRetirementTimeoutWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
+    }
+
+    private func cancelRFCOMMRetirementTimeout() {
+        rfcommRetirementTimeoutWorkItem?.cancel()
+        rfcommRetirementTimeoutWorkItem = nil
+    }
+
+    private func abandonStuckRFCOMMRetirement() {
+        rfcommRetirementTimeoutWorkItem = nil
+        guard rfcommCloseCompletion.wait(timeout: .now()) != .success else { return }
+        recordDiagnostic("RFCOMM retirement timed out", failure: true)
+        for io in retiringChannelIO.values { io.abandonClose() }
+    }
+
+    private func releaseControlChannelForMultipointHandoff() {
+        guard stage == .ready, !yieldingControlChannel, lastKnownConnectedMultipointCount >= 2,
+              lastKnownLocalHostInInventory, !localHostIsPlayingToHeadphones(), lastKnownSelectedSourceIsComputer,
+              let local = localHostAddress(), let selected = lastKnownSelectedSourceAddress, selected != local else { return }
+        beginControlChannelYield()
+        cancelScheduledRetry(resetAttempts: false)
+        closeSonyLink()
+        isDeviceConnected = device?.isClassicConnected() ?? isDeviceConnected
+        linkState = .controlBusy
+        recordDiagnostic("released headphone controls for multipoint handoff")
+    }
+
+    private func scheduleControlReconnectAfterLoss() {
+        let held = controlReadyAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        if held < controlContentionWindow {
+            rapidControlLossCount += 1
+        } else {
+            rapidControlLossCount = 0
+        }
+        controlReadyAt = nil
+        if lastKnownConnectedMultipointCount >= 2, rapidControlLossCount >= controlContentionYieldThreshold,
+           !localHostIsPlayingToHeadphones() {
+            beginControlChannelYield()
+            cancelScheduledRetry(resetAttempts: false)
+            recordDiagnostic("yielding headphone controls during multipoint contention")
+            return
+        }
+        scheduleRetry()
     }
 }

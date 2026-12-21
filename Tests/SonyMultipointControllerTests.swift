@@ -739,6 +739,159 @@ final class SonyMultipointControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testIdleMultipointHostYieldsControlAfterRepeatedContention() {
+        let controller = contendedController(localAddress: "02:00:00:00:00:02", selected: 1)
+        defer { controller.simulateControlLoss() }
+        XCTAssertTrue(controller.simulatedYieldingControlChannel)
+        XCTAssertEqual(controller.linkState, .controlBusy)
+        XCTAssertEqual(controller.lastErrorMessage, String(localized: "The headphones are controlled by MacBook Pro."))
+        XCTAssertNil(controller.retrySecondsRemaining)
+        controller.simulateAutomaticRefresh()
+        XCTAssertEqual(controller.linkState, .controlBusy)
+        XCTAssertFalse(controller.isReady)
+        controller.simulatedLocalHostIsPlaying = true
+        controller.simulateAutomaticRefresh()
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        XCTAssertEqual(controller.simulatedPendingFrame?.payload, [0, 0])
+    }
+
+    @MainActor
+    func testPlayingMultipointHostKeepsReclaimingControl() {
+        let controller = contendedController(localAddress: "02:00:00:00:00:02", selected: 1, playing: true)
+        defer { controller.simulateControlLoss() }
+        loseControlTwice(controller)
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        XCTAssertEqual(controller.linkState, .controlBusy)
+        XCTAssertNotNil(controller.retrySecondsRemaining)
+    }
+
+    @MainActor
+    func testSelectedIdleMultipointHostYieldsAfterContentionSoHandoffCanFinish() {
+        let controller = contendedController(localAddress: "02:00:00:00:00:01", selected: 1)
+        defer { controller.simulateControlLoss() }
+        loseControlTwice(controller)
+        XCTAssertTrue(controller.simulatedYieldingControlChannel)
+        XCTAssertEqual(controller.lastErrorMessage, String(localized: "The headphones are controlled by MacBook Air."))
+        XCTAssertNil(controller.retrySecondsRemaining)
+        controller.simulateAutomaticRefresh()
+        XCTAssertTrue(controller.simulatedYieldingControlChannel)
+        XCTAssertFalse(controller.isReady)
+    }
+
+    @MainActor
+    func testIdleHostReleasesControlsWhenAnotherMacBecomesTheSelectedSource() {
+        let controller = contendedController(localAddress: "02:00:00:00:00:01", selected: 1)
+        defer { controller.simulateControlLoss() }
+        XCTAssertTrue(controller.isReady)
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        controller.simulateProtocolMessage(inventory(selected: 2), type: 0x0E)
+        XCTAssertTrue(controller.simulatedYieldingControlChannel)
+        XCTAssertFalse(controller.isReady)
+        XCTAssertEqual(controller.linkState, .controlBusy)
+        XCTAssertEqual(controller.statusText, String(localized: "Controlled by MacBook Air"))
+        XCTAssertEqual(controller.lastErrorMessage, String(localized: "The headphones are controlled by MacBook Air."))
+        XCTAssertFalse(controller.diagnosticReport.contains("MacBook Air"))
+        controller.simulatedLocalHostIsPlaying = true
+        controller.simulateAutomaticRefresh()
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        XCTAssertEqual(controller.simulatedPendingFrame?.payload, [0, 0])
+    }
+
+    @MainActor
+    func testIdleHostKeepsControlsWhenAPhoneIsTheSelectedSource() {
+        let controller = SonyHeadphonesController(startAutomatically: false, simulated: true)
+        defer { controller.simulateControlLoss() }
+        controller.simulateBluetoothInitialization()
+        controller.simulatedLocalHostAddress = "02:00:00:00:00:01"
+        controller.simulateDeviceConnection(named: "WH-1000XM5")
+        controller.simulateProtocolMessage(inventory(selected: 2, secondName: "iPhone", secondClass: (0x5A, 0x02, 0x0C)), type: 0x0E)
+        XCTAssertEqual(controller.multipoint.selectedSource?.name, "iPhone")
+        XCTAssertFalse(controller.multipoint.selectedSource?.isComputer == true)
+        XCTAssertTrue(controller.isReady)
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+    }
+
+    @MainActor
+    func testIdleHostKeepsControlsWhenLocalAddressIsMissingFromInventory() {
+        let controller = contendedController(localAddress: "02:00:00:00:00:99", selected: 2)
+        defer { controller.simulateControlLoss() }
+        XCTAssertTrue(controller.isReady)
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        XCTAssertTrue(controller.diagnosticReport.contains("Local host in multipoint inventory: No"))
+    }
+
+    @MainActor
+    func testVisibleRetryDoesNotReclaimYieldedMultipointControls() {
+        let controller = contendedController(localAddress: "02:00:00:00:00:01", selected: 2)
+        defer { controller.simulateControlLoss() }
+        XCTAssertTrue(controller.simulatedYieldingControlChannel)
+        XCTAssertFalse(controller.retryControlsIfNeeded())
+        XCTAssertTrue(controller.simulatedYieldingControlChannel)
+        XCTAssertFalse(controller.isReady)
+        controller.simulateAutomaticRefresh()
+        XCTAssertTrue(controller.simulatedYieldingControlChannel)
+        XCTAssertFalse(controller.isReady)
+    }
+
+    @MainActor
+    func testExplicitRefreshReclaimsYieldedMultipointControls() {
+        let controller = contendedController(localAddress: "02:00:00:00:00:02", selected: 1)
+        defer { controller.simulateControlLoss() }
+        XCTAssertTrue(controller.simulatedYieldingControlChannel)
+        controller.refresh()
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        XCTAssertEqual(controller.simulatedPendingFrame?.payload, [0, 0])
+    }
+
+    @MainActor
+    func testSingleHostControlLossStillReconnectsWithoutYielding() {
+        let controller = SonyHeadphonesController(startAutomatically: false, simulated: true)
+        defer { controller.simulateControlLoss() }
+        controller.simulateBluetoothInitialization()
+        controller.simulateDeviceConnection(named: "WH-1000XM5")
+        controller.simulateUnexpectedControlDisconnect()
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        XCTAssertNotNil(controller.retrySecondsRemaining)
+        controller.simulateDeviceConnection(named: "WH-1000XM5")
+        controller.simulateUnexpectedControlDisconnect()
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        XCTAssertNotNil(controller.retrySecondsRemaining)
+    }
+
+    @MainActor
+    private func contendedController(localAddress: String, selected: UInt8, playing: Bool = false) -> SonyHeadphonesController {
+        let controller = SonyHeadphonesController(startAutomatically: false, simulated: true)
+        controller.simulateBluetoothInitialization()
+        controller.simulatedLocalHostAddress = localAddress
+        controller.simulatedLocalHostIsPlaying = playing
+        controller.simulateDeviceConnection(named: "WH-1000XM5")
+        controller.simulateProtocolMessage(inventory(selected: selected), type: 0x0E)
+        if controller.isReady {
+            XCTAssertEqual(controller.multipoint.devices.filter(\.isConnected).count, 2)
+        }
+        return controller
+    }
+
+    @MainActor
+    private func loseControlTwice(_ controller: SonyHeadphonesController) {
+        controller.simulateUnexpectedControlDisconnect()
+        XCTAssertFalse(controller.simulatedYieldingControlChannel)
+        XCTAssertNotNil(controller.retrySecondsRemaining)
+        controller.simulateDeviceConnection(named: "WH-1000XM5")
+        controller.simulateProtocolMessage(inventory(selected: 1), type: 0x0E)
+        controller.simulateUnexpectedControlDisconnect()
+    }
+
+    private func inventory(selected: UInt8, secondName: String = "MacBook Air", secondClass: (UInt8, UInt8, UInt8) = (0x2A, 0x41, 4)) -> [UInt8] {
+        [0x37, 2, 2] + entry(address: "02:00:00:00:00:01", id: 1, name: "MacBook Pro")
+            + entry(address: "02:00:00:00:00:02", id: 2, name: secondName, deviceClass: secondClass) + [selected]
+    }
+
+    private func entry(address: String, id: UInt8, name: String, deviceClass: (UInt8, UInt8, UInt8) = (0x2A, 0x41, 4)) -> [UInt8] {
+        Array(address.utf8) + [id, deviceClass.0, deviceClass.1, deviceClass.2, UInt8(name.utf8.count)] + Array(name.utf8)
+    }
+
+    @MainActor
     private func preparedController() -> SonyHeadphonesController {
         let controller = SonyHeadphonesController(startAutomatically: false, simulated: true)
         controller.simulateDeviceConnection(named: "WF-1000XM5")

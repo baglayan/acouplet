@@ -19,6 +19,7 @@ final class RFCOMMChannelIO: NSObject, @unchecked Sendable {
 
     @MainActor private var opening: Bool
     @MainActor private var terminal = false
+    @MainActor private var abandoned = false
     @MainActor private var pendingCloses = 0
     @MainActor private var closeStatus = kIOReturnSuccess
     @MainActor private var closeCompletion: (@MainActor @Sendable (IOReturn, IOReturn) -> Void)?
@@ -88,6 +89,13 @@ final class RFCOMMChannelIO: NSObject, @unchecked Sendable {
         didClose()
     }
 
+    @MainActor
+    func abandonClose() {
+        terminal = true
+        abandoned = true
+        finishClosing()
+    }
+
     @objc nonisolated
     private func deviceDisconnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
         DispatchQueue.main.async { self.didDisconnect() }
@@ -96,8 +104,9 @@ final class RFCOMMChannelIO: NSObject, @unchecked Sendable {
     @MainActor
     private func requestClose() {
         pendingCloses += 1
+        let channel = self.channel
         DispatchQueue.global(qos: .utility).async {
-            let status = self.channel!.close()
+            let status = channel?.close() ?? kIOReturnNoDevice
             DispatchQueue.main.async {
                 self.closeStatus = status
                 self.pendingCloses -= 1
@@ -108,7 +117,7 @@ final class RFCOMMChannelIO: NSObject, @unchecked Sendable {
 
     @MainActor
     private func finishClosing() {
-        guard terminal, pendingCloses == 0, let completion = closeCompletion else { return }
+        guard terminal, abandoned || pendingCloses == 0, let completion = closeCompletion else { return }
         closeCompletion = nil
         disconnectNotification?.unregister()
         disconnectNotification = nil

@@ -226,6 +226,55 @@ final class RFCOMMChannelIOTests: XCTestCase {
     }
 
     @MainActor
+    func testAbandonedCloseCompletesWithoutNativeCloseCallback() async {
+        let returned = expectation(description: "Opening close returned")
+        let closed = expectation(description: "Abandoned retirement completed")
+        let channel = TestChannel(onClose: { returned.fulfill() })
+        let io = RFCOMMChannelIO(channel: channel, opening: true)
+        io.close { _, _ in closed.fulfill() }
+        await fulfillment(of: [returned], timeout: 2)
+        io.abandonClose()
+        await fulfillment(of: [closed], timeout: 2)
+        XCTAssertEqual(channel.closeCount, 1)
+        XCTAssertEqual(channel.delegateClearCount, 1)
+        io.didClose()
+        io.abandonClose()
+    }
+
+    @MainActor
+    func testAbandonedCloseIgnoresLateNativeCloseCompletion() async {
+        let started = expectation(description: "Native close started")
+        let closed = expectation(description: "Abandoned retirement completed")
+        let lateClose = expectation(description: "Late native close returned")
+        let release = DispatchSemaphore(value: 0)
+        let channel = TestChannel(onClose: {
+            started.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            lateClose.fulfill()
+        })
+        let io = RFCOMMChannelIO(channel: channel)
+        var completions = 0
+        io.close { _, _ in
+            completions += 1
+            closed.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 2)
+        io.abandonClose()
+        await fulfillment(of: [closed], timeout: 2)
+        XCTAssertEqual(completions, 1)
+        release.signal()
+        await fulfillment(of: [lateClose], timeout: 2)
+        let settled = expectation(description: "Late close completion drained")
+        DispatchQueue.main.async { settled.fulfill() }
+        await fulfillment(of: [settled], timeout: 2)
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(channel.closeCount, 1)
+        XCTAssertEqual(channel.delegateClearCount, 1)
+        io.didClose()
+        io.abandonClose()
+    }
+
+    @MainActor
     func testRetiredOpeningSettlesOnFailureOrDeviceDisconnectWithoutCloseCallback() async {
         for failedOpen in [true, false] {
             let returned = expectation(description: "Opening close returned")
